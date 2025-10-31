@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# -----------------------------------------------------------
+#  Enhanced Linux System Information Collector
+#  Author: ChatGPT
+#  Version: 1.5
+#  Description:
+#    Collects comprehensive system, user, network, service,
+#    and security information for auditing or diagnostics.
+# -----------------------------------------------------------
+
+set -o pipefail
+exec 2>/dev/null
+
+# ==== Output File ====
+HOSTNAME=$(hostname -s)
+DATE=$(date +%F_%H-%M-%S)
+OUTFILE="systeminfo_${HOSTNAME}_${DATE}.md"
+
+touch "$OUTFILE" || { echo "❌ Cannot create output file"; exit 1; }
+
+print_msg() {
+  echo -e "\n## $1\n" | tee -a "$OUTFILE"
+}
+
+print_code() {
+  if [ -n "$1" ]; then
+    echo -e "\`\`\`\n$1\n\`\`\`\n" | tee -a "$OUTFILE"
+  else
+    echo -e "\`\`\`\n(empty)\n\`\`\`\n" | tee -a "$OUTFILE"
+  fi
+}
+
+cmd_run() {
+  if command -v "$1" >/dev/null 2>&1; then
+    shift
+    "$@" 2>/dev/null
+  else
+    echo "Command not found: $1"
+  fi
+}
+
+# ==== Header ====
+echo "# Linux System Information Report" | tee "$OUTFILE"
+echo "_Generated: $(date)_" | tee -a "$OUTFILE"
+echo "_Host: $HOSTNAME_" | tee -a "$OUTFILE"
+echo -e "\n---\n" | tee -a "$OUTFILE"
+
+
+# ==== 1. System Info ====
+print_msg "System Info"
+print_code "$(uname -a)"
+print_code "$(cat /etc/os-release 2>/dev/null)"
+print_code "$(uptime)"
+print_code "$(lscpu 2>/dev/null | head -n 20)"
+
+# ==== 2. Hardware ====
+print_msg "Hardware"
+print_code "$(free -h)"
+print_code "$(df -hT)"
+print_code "$(lsblk -o NAME,FSTYPE,SIZE,MOUNTPOINT | column -t)"
+print_code "$(lspci 2>/dev/null | head -n 20)"
+print_code "$(lsusb 2>/dev/null | head -n 20)"
+
+# ==== 3. Network ====
+print_msg "Network Interfaces"
+print_code "$(cmd_run ip ip a || cmd_run ifconfig /sbin/ifconfig -a)"
+print_msg "Routing Table"
+print_code "$(cmd_run ip ip route show || /sbin/route -nee)"
+print_msg "DNS Servers"
+print_code "$(grep -oP '\d+\.\d+\.\d+\.\d+' /etc/resolv.conf)"
+print_msg "Listening Ports"
+print_code "$(cmd_run ss ss -tunap || netstat -tulpen)"
+print_msg "ARP Table"
+print_code "$(cmd_run arp arp -n -a)"
+print_msg "Firewall Rules"
+print_code "$(cmd_run iptables iptables -L)"
+print_code "$(cmd_run ufw ufw status verbose)"
+
+# ==== 4. User & Privilege ====
+print_msg "User Accounts"
+print_code "$(cat /etc/passwd | awk -F: '{print $1,$3,$7}')"
+print_msg "Users with UID 0"
+print_code "$(awk -F: '$3==0{print $1}' /etc/passwd)"
+print_msg "Login-capable Users"
+print_code "$(awk -F: '($7!~/nologin|false/){print $1":"$7}' /etc/passwd)"
+print_msg "Sudoers"
+print_code "$(grep -v '^#' /etc/sudoers | grep -v '^$')"
+print_msg "Current User"
+print_code "$(whoami)"
+print_msg "Logged in Users"
+print_code "$(who)"
+print_msg "Last Logins"
+print_code "$(last -n 10)"
+
+# ==== 5. SSH Keys ====
+print_msg "SSH Keys"
+for dir in /root /home/*; do
+  if [ -d "$dir/.ssh" ]; then
+    print_msg "$dir/.ssh/"
+    print_code "$(ls -l $dir/.ssh)"
+    [ -f "$dir/.ssh/authorized_keys" ] && print_code "$(cat $dir/.ssh/authorized_keys)"
+  fi
+done
+
+# ==== 6. Services & Processes ====
+print_msg "Running Processes (Top 20)"
+print_code "$(ps aux --sort=-%mem | head -n 20)"
+print_msg "Active Services"
+print_code "$(systemctl list-units --type=service --state=running | head -n 50)"
+print_msg "Enabled at Boot"
+print_code "$(systemctl list-unit-files --type=service | grep enabled)"
+print_msg "Listening Processes"
+print_code "$(lsof -i -P -n | grep LISTEN | head -n 30)"
+
+# ==== 7. Cron Jobs & Persistence ====
+print_msg "Cron Jobs"
+print_code "$(crontab -l 2>/dev/null)"
+print_code "$(ls -l /etc/cron.*/* 2>/dev/null)"
+print_code "$(find /var/spool/cron/ -type f -exec cat {} \; 2>/dev/null)"
+print_msg "Startup Scripts"
+print_code "$(ls /etc/rc*.d/ 2>/dev/null)"
+print_code "$(grep -E 'curl|wget|bash|sh|python' ~/.bashrc ~/.profile 2>/dev/null)"
+
+# ==== 8. Security & Privilege Escalation ====
+print_msg "SUID Files"
+print_code "$(find / -perm -4000 -type f 2>/dev/null)"
+print_msg "World Writable Files"
+print_code "$(find / -xdev -type f -perm -0002 2>/dev/null | head -n 30)"
+print_msg "Files with Capabilities"
+print_code "$(cmd_run getcap getcap -r / 2>/dev/null)"
+print_msg "pkexec / polkit version"
+print_code "$(
+  if command -v pkexec >/dev/null; then
+    VER=$(strings $(which pkexec) | grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -V | tail -1)
+    echo "pkexec version: $VER"
+  else
+    echo "pkexec not found"
+  fi
+)"
+print_code "$(pkexec --version 2>/dev/null && stat /usr/bin/pkexec && strings -a /usr/bin/pkexec | grep -q "PwnKit" && echo "⚠️ 可能未打补丁，存在漏洞" || echo "✅ 已修复或无 pkexec")"
+
+# ==== 9. Logs & History ====
+print_msg "Auth Log (last ssh logins)"
+print_code "$(grep 'sshd.*Accepted' /var/log/auth.log /var/log/secure 2>/dev/null | tail -n 30)"
+print_msg "Command History"
+print_code "$(tail -n 50 ~/.bash_history 2>/dev/null)"
+print_msg "Recent System Logs"
+print_code "$(journalctl -n 30 2>/dev/null)"
+
+# ==== 10. Container / Virtualization ====
+print_msg "Virtualization Check"
+print_code "$(systemd-detect-virt 2>/dev/null)"
+print_msg "Docker Containers"
+print_code "$(docker ps 2>/dev/null || echo 'No docker')"
+print_msg "LXC Containers"
+print_code "$(lxc-ls --fancy 2>/dev/null || echo 'No LXC')"
+
+# ==== 11. Environment ====
+print_msg "Environment Variables"
+print_code "$(env)"
+print_msg "PATH"
+print_code "$PATH"
+
+# ==== 12. Software Packages ====
+print_msg "Installed Packages (Top 20)"
+if command -v dpkg >/dev/null; then
+  print_code "$(dpkg -l | head -n 20)"
+elif command -v rpm >/dev/null; then
+  print_code "$(rpm -qa | head -n 20)"
+fi
+
+# ==== 13. hosts ====
+print_msg "/etc/hosts"
+print_code "$(cat /etc/hosts)"
+
+# ==== Wrap Up ====
+print_msg "Summary"
+print_code "Report file generated: $OUTFILE"
+
+# Compress result
+ARCHIVE="systeminfo_${HOSTNAME}_${DATE}.tar.gz"
+tar -czf "$ARCHIVE" "$OUTFILE" && echo "✅ Saved and compressed to $ARCHIVE" || echo "⚠️ Compression failed"
